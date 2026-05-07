@@ -1,155 +1,179 @@
-import json
-import logging
-from fastapi import FastAPI, Request, Depends, HTTPException
+import os
+from fastapi import FastAPI, Depends, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import func
-from pydantic import BaseModel
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
+import json
+from datetime import datetime
 
-from database import engine, get_db, SyncedSale, SyncedProduct
+from database import engine, Base, get_db
+from models import Client, CloudSale, CloudProduct
 
-# Configuração de logging para ver o que acontece no console
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("pdv_cloud")
+# Cria as tabelas se não existirem (ideal para testes locais com SQLite)
+Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="PDV Cloud Dashboard")
+app = FastAPI(title="PDV Cloud API")
 
-class PayloadSchema(BaseModel):
-    cnpj: str
-    timestamp: str
-    sales: List[Dict[str, Any]]
-    products: List[Dict[str, Any]]
-
-def safe_float(v):
-    try:
-        if v is None: return 0.0
-        return float(v)
-    except:
-        return 0.0
-
-def ensure_json_string(v):
-    if v is None: return "[]"
-    if isinstance(v, (list, dict)):
-        return json.dumps(v)
-    return str(v)
+# Verifica autenticação via Header X-API-Key ou CNPJ simples
+def verify_api_key(x_api_key: str = Header(None), cnpj: str = Header(None), db: Session = Depends(get_db)):
+    # Em produção, você verificaria o x_api_key real. 
+    # Por enquanto, apenas aceitamos se um CNPJ for fornecido
+    if not cnpj:
+         raise HTTPException(status_code=401, detail="CNPJ Header missing")
+    return cnpj
 
 @app.post("/api/sync")
-async def receive_sync_data(payload: PayloadSchema, db: Session = Depends(get_db)):
-    cnpj = payload.cnpj
-    logger.info(f"[*] Recebendo sync de CNPJ: {cnpj} - {len(payload.sales)} vendas, {len(payload.products)} produtos.")
-    
-    try:
-        # Processa vendas
-        for sale in payload.sales:
-            # Verifica se já existe para evitar duplicação em re-envios
-            # O PDV envia 'id', mas o dashboard busca por 'local_id' no banco
-            local_id = sale.get('id')
-            if local_id is None: continue
-
-            existing = db.query(SyncedSale).filter(SyncedSale.local_id == local_id, SyncedSale.cnpj == cnpj).first()
-            if not existing:
-                # O PDV envia 'items', mas o código antigo buscava 'itens'
-                items_data = sale.get('items') or sale.get('itens') or '[]'
-                
-                new_sale = SyncedSale(
-                    cnpj=cnpj,
-                    local_id=local_id,
-                    total=safe_float(sale.get('total')),
-                    date=sale.get('date'),
-                    itens_json=ensure_json_string(items_data)
-                )
-                db.add(new_sale)
-                
-        # Processa produtos
-        for prod in payload.products:
-            code = str(prod.get('code') or "")
-            if not code: continue
-
-            existing = db.query(SyncedProduct).filter(SyncedProduct.local_code == code, SyncedProduct.cnpj == cnpj).first()
-            if not existing:
-                new_prod = SyncedProduct(
-                    cnpj=cnpj,
-                    local_code=code,
-                    name=prod.get('name'),
-                    price=safe_float(prod.get('price')),
-                    stock=safe_float(prod.get('stock'))
-                )
-                db.add(new_prod)
-            else:
-                # Atualiza preço e estoque se já existe
-                existing.price = safe_float(prod.get('price'))
-                existing.stock = safe_float(prod.get('stock'))
-                
-        db.commit()
-        return {"success": True, "message": f"Recebidas {len(payload.sales)} vendas e {len(payload.products)} produtos."}
-    except Exception as e:
-        db.rollback()
-        logger.error(f"[!] Erro ao processar sync: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/", response_class=HTMLResponse)
-async def dashboard(db: Session = Depends(get_db)):
-    # Pega dados básicos para o dashboard
-    total_sales = db.query(func.count(SyncedSale.id)).scalar()
-    total_revenue = db.query(func.sum(SyncedSale.total)).scalar() or 0.0
-    total_products = db.query(func.count(SyncedProduct.id)).scalar()
-    
-    # Lista as últimas 10 vendas
-    recent_sales = db.query(SyncedSale).order_by(SyncedSale.id.desc()).limit(10).all()
-    
-    sales_html = ""
-    for s in recent_sales:
-        sales_html += f"<li>Venda #{s.local_id} - R$ {s.total:.2f} - {s.date} (CNPJ: {s.cnpj})</li>"
+def sync_data(request_data: Dict[Any, Any], db: Session = Depends(get_db)):
+    cnpj = request_data.get("cnpj")
+    if cnpj:
+        import re
+        cnpj = re.sub(r'\D', '', cnpj)
+    if not cnpj or cnpj == "UNKNOWN":
+        return {"success": False, "error": "CNPJ não informado ou inválido"}
         
-    html_content = f"""
+    sales_data = request_data.get("sales", [])
+    products_data = request_data.get("products", [])
+    
+    # Processa Vendas
+    for s in sales_data:
+        # Checa se já existe
+        existing = db.query(CloudSale).filter(CloudSale.cnpj == cnpj, CloudSale.local_id == s.get("id")).first()
+        if existing:
+            # Atualiza
+            existing.canceled = s.get("canceled", False)
+            existing.total = s.get("total", existing.total)
+            existing.synced_at = datetime.now()
+        else:
+            # Insere
+            new_sale = CloudSale(
+                cnpj=cnpj,
+                local_id=s.get("id"),
+                date=s.get("date"),
+                items=s.get("items"),
+                subtotal=s.get("subtotal"),
+                discount=s.get("discount"),
+                total=s.get("total"),
+                paymentMethod=s.get("paymentMethod"),
+                amountReceived=s.get("amountReceived"),
+                change=s.get("change"),
+                canceled=s.get("canceled", False),
+                cashId=s.get("cashId"),
+                payments=s.get("payments"),
+                operador=s.get("operador")
+            )
+            db.add(new_sale)
+            
+    # Processa Produtos
+    for p in products_data:
+        existing = db.query(CloudProduct).filter(CloudProduct.cnpj == cnpj, CloudProduct.code == p.get("code")).first()
+        if existing:
+            existing.name = p.get("name")
+            existing.price = p.get("price")
+            existing.stock = p.get("stock")
+            existing.synced_at = datetime.now()
+        else:
+            new_prod = CloudProduct(
+                cnpj=cnpj,
+                code=p.get("code"),
+                name=p.get("name"),
+                price=p.get("price"),
+                purchase=p.get("purchase"),
+                stock=p.get("stock"),
+                minStock=p.get("minStock"),
+                category=p.get("category"),
+                brand=p.get("brand")
+            )
+            db.add(new_prod)
+            
+    db.commit()
+    
+    return {"success": True, "message": f"Sincronizados {len(sales_data)} vendas e {len(products_data)} produtos."}
+
+@app.get("/api/dashboard/{cnpj}")
+def get_dashboard_data(cnpj: str, db: Session = Depends(get_db)):
+    """Retorna dados resumidos para o Dashboard web."""
+    import re
+    cnpj = re.sub(r'\D', '', cnpj)
+    
+    # Vendas não canceladas
+    sales = db.query(CloudSale).filter(CloudSale.cnpj == cnpj, CloudSale.canceled == False).all()
+    
+    from datetime import datetime
+    hoje_str = datetime.now().strftime("%d/%m/%Y")
+    
+    vendas_hoje = [s for s in sales if s.date and s.date.startswith(hoje_str)]
+    
+    total_faturado = sum([s.total or 0 for s in sales])
+    total_vendas = len(sales)
+    
+    hoje_faturado = sum([s.total or 0 for s in vendas_hoje])
+    hoje_qtd = len(vendas_hoje)
+    
+    return {
+        "success": True,
+        "cnpj": cnpj,
+        "hoje_faturado": hoje_faturado,
+        "hoje_vendas": hoje_qtd,
+        "total_faturado": total_faturado,
+        "total_vendas": total_vendas,
+        "data_hoje": hoje_str
+    }
+
+# Servir página HTML simples
+@app.get("/", response_class=HTMLResponse)
+def get_dashboard_html():
+    return """
+    <!DOCTYPE html>
     <html>
-        <head>
-            <title>PDV Cloud - Dashboard</title>
-            <style>
-                body {{ font-family: Arial, sans-serif; background: #f4f7f6; margin: 0; padding: 20px; }}
-                .container {{ max-width: 800px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }}
-                h1 {{ color: #333; }}
-                .stats {{ display: flex; gap: 20px; margin-bottom: 20px; }}
-                .stat-box {{ flex: 1; background: #e9ecef; padding: 15px; border-radius: 6px; text-align: center; }}
-                .stat-box h3 {{ margin: 0 0 10px 0; color: #555; }}
-                .stat-box p {{ margin: 0; font-size: 24px; font-weight: bold; color: #007bff; }}
-                ul {{ list-style: none; padding: 0; }}
-                li {{ padding: 10px; border-bottom: 1px solid #ddd; }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <h1>☁️ Painel de Vendas na Nuvem</h1>
-                <div class="stats">
-                    <div class="stat-box">
-                        <h3>Total Receita</h3>
-                        <p>R$ {total_revenue:.2f}</p>
-                    </div>
-                    <div class="stat-box">
-                        <h3>Vendas</h3>
-                        <p>{total_sales}</p>
-                    </div>
-                    <div class="stat-box">
-                        <h3>Produtos Sincronizados</h3>
-                        <p>{total_products}</p>
-                    </div>
-                </div>
-                
-                <h2>Últimas 10 Vendas Sincronizadas</h2>
-                <ul>
-                    {sales_html or "<li>Nenhuma venda sincronizada ainda.</li>"}
-                </ul>
-                <p><small>Este é um dashboard em tempo real. Atualize a página para ver os novos dados.</small></p>
+    <head>
+        <title>Retaguarda Nuvem PDV</title>
+        <style>
+            body { font-family: Arial; background: #f4f4f9; padding: 20px; }
+            .card { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); display: inline-block; margin: 10px; width: 250px; text-align: center; }
+            h1 { color: #333; }
+            .value { font-size: 24px; font-weight: bold; color: #2563eb; }
+        </style>
+    </head>
+    <body>
+        <h1>📊 Retaguarda em Nuvem</h1>
+        <div>
+            <input type="text" id="cnpjInput" placeholder="Digite seu CNPJ..." />
+            <button onclick="carregar()">Buscar Dados</button>
+        </div>
+        <br>
+        <div id="results" style="display:none;">
+            <div class="card" style="border: 2px solid #2563eb;">
+                <h3>Vendas Hoje</h3>
+                <div class="value" id="hojeQtd">0</div>
+                <div class="value" style="color: #10b981; margin-top: 10px;" id="hojeFaturado">R$ 0,00</div>
             </div>
-        </body>
+            <div class="card">
+                <h3>Total Geral (Mês/Ano)</h3>
+                <div class="value" id="qtdVendas" style="font-size: 18px; color: #666;">0</div>
+                <div class="value" id="valFaturado" style="font-size: 18px; color: #666;">R$ 0,00</div>
+            </div>
+        </div>
+        
+        <script>
+            async function carregar() {
+                const cnpj = document.getElementById('cnpjInput').value;
+                if(!cnpj) return;
+                
+                const res = await fetch('/api/dashboard/' + cnpj);
+                const data = await res.json();
+                
+                if(data.success) {
+                    document.getElementById('results').style.display = 'block';
+                    
+                    document.getElementById('hojeQtd').innerText = data.hoje_vendas + ' vendas';
+                    document.getElementById('hojeFaturado').innerText = 'R$ ' + data.hoje_faturado.toFixed(2).replace('.', ',');
+                    
+                    document.getElementById('qtdVendas').innerText = data.total_vendas + ' vendas';
+                    document.getElementById('valFaturado').innerText = 'R$ ' + data.total_faturado.toFixed(2).replace('.', ',');
+                }
+            }
+        </script>
+    </body>
     </html>
     """
-    return html_content
-
-if __name__ == "__main__":
-    import uvicorn
-    # No local, roda na porta 8000. No Render, ele usa a porta definida pelo sistema.
-    import os
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
